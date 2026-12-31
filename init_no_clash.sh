@@ -16,19 +16,48 @@ fi
 SSH_PORT="${SSH_PORT:-50000}"
 BACKUP_DIR="/root/ssh_backup_$(date +%Y%m%d_%H%M%S)"
 
+ensure_local_hostname() {
+  local name backup
+  name=$(hostname) || return 1
+  [[ $name =~ ^[[:alnum:]][[:alnum:].-]*$ ]] || return 1
+  # 只查本地映射，避免 DNS 暂时可用掩盖 hosts 缺项。保留已有地址和别名。
+  if ! getent -s files hosts "$name" >/dev/null; then
+    backup=$(mktemp /var/backups/hosts-before-init.XXXXXXXX) || return 1
+    cp -p /etc/hosts "$backup" || return 1
+    echo "主机名映射备份：$backup"
+    printf '\n127.0.1.1\t%s\n' "$name" >> /etc/hosts || return 1
+  fi
+  getent -s files hosts "$name" && timeout 5s getent hosts "$name" >/dev/null
+}
+
 step1_install_packages() {
-  echo "===== 步骤1：安装基础软件（含 curl + sudo） ====="
-  local pkgs="sudo curl vim wget telnet iperf3 iproute2"
-
+  echo "===== 步骤1：安装基础软件和 Chrony ====="
+  local pkgs=(sudo curl vim wget telnet iperf3 iproute2) plan p
+  local -x DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs
-
-  for p in $pkgs; do
-    dpkg -s "$p" >/dev/null 2>&1 || {
+  # 允许 Debian 默认校时服务被替换，不为安装 Chrony 自动移除其他包。
+  if ! plan=$(LC_ALL=C apt-get -s install "${pkgs[@]}" chrony) ||
+     awk '$1 == "Remv" && $2 !~ /^systemd-timesyncd(:[^ ]+)?$/ {bad=1} END {exit !bad}' <<<"$plan" ||
+     ! apt-get install -y "${pkgs[@]}" chrony; then
+    echo "警告：Chrony 联合安装失败或涉及额外卸包，回退到原基础包。" >&2
+    apt-get install -y --no-remove "${pkgs[@]}"
+  fi
+  for p in "${pkgs[@]}"; do
+    [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || {
       echo "错误：$p 安装失败"
       return 1
     }
   done
+
+  if [[ $(dpkg-query -W -f='${db:Status-Status}' chrony 2>/dev/null) != installed ]]; then
+    echo "警告：Chrony 未安装，需复核自动校时。" >&2
+  elif ! systemctl enable --now chrony; then
+    echo "警告：Chrony 启动或自启设置失败，需复核。" >&2
+  elif timeout 30s chronyc waitsync 15 0.1 0 2 >/dev/null; then
+    echo "Chrony 已同步，剩余校正量小于 100 ms。"
+  else
+    echo "警告：Chrony 尚未同步，检查时间源和出站 UDP 123；继续初始化。" >&2
+  fi
   echo "步骤1完成。"
 }
 
@@ -222,6 +251,7 @@ JAIL
 }
 
 main() {
+  ensure_local_hostname || echo "警告：本机主机名映射检查失败，需复核 /etc/hosts。" >&2
   step1_install_packages
   step2_tools_script
   step_env_vars
